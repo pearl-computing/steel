@@ -68,6 +68,52 @@ use super::lists::Pair;
 #[cfg(feature = "sync")]
 use super::Vector;
 
+/// Returns `true` only for `SteelVal` variants that can transitively reference
+/// `HeapAllocated` slots or other GC-traced containers. Leaf/primitive values
+/// cannot hold `HeapRef`s and can be skipped without cloning or enqueueing.
+#[inline]
+fn steel_val_needs_gc_trace(value: &SteelVal) -> bool {
+    match value {
+        SteelVal::BoolV(_)
+        | SteelVal::NumV(_)
+        | SteelVal::IntV(_)
+        | SteelVal::Rational(_)
+        | SteelVal::BigRational(_)
+        | SteelVal::BigNum(_)
+        | SteelVal::Complex(_)
+        | SteelVal::CharV(_)
+        | SteelVal::Void
+        | SteelVal::StringV(_)
+        | SteelVal::FuncV(_)
+        | SteelVal::SymbolV(_)
+        | SteelVal::PortV(_)
+        | SteelVal::FutureFunc(_)
+        | SteelVal::FutureV(_)
+        | SteelVal::BoxedFunction(_)
+        | SteelVal::MutFunc(_)
+        | SteelVal::BuiltIn(_)
+        | SteelVal::Reference(_)
+        | SteelVal::ByteVector(_) => false,
+        SteelVal::Closure(_)
+        | SteelVal::VectorV(_)
+        | SteelVal::Custom(_)
+        | SteelVal::HashMapV(_)
+        | SteelVal::HashSetV(_)
+        | SteelVal::CustomStruct(_)
+        | SteelVal::IterV(_)
+        | SteelVal::ReducerV(_)
+        | SteelVal::StreamV(_)
+        | SteelVal::ContinuationFunction(_)
+        | SteelVal::ListV(_)
+        | SteelVal::MutableVector(_)
+        | SteelVal::BoxedIterator(_)
+        | SteelVal::SyntaxObject(_)
+        | SteelVal::Boxed(_)
+        | SteelVal::HeapAllocated(_)
+        | SteelVal::Pair(_) => true,
+    }
+}
+
 #[derive(Default)]
 pub struct GlobalSlotRecycler {
     // Use a hashset to check for free slots.
@@ -218,26 +264,8 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
     }
 
     fn push_back(&mut self, value: SteelVal) {
-        // TODO: Determine if all numbers should push back.
-        match &value {
-            SteelVal::BoolV(_)
-            | SteelVal::NumV(_)
-            | SteelVal::IntV(_)
-            | SteelVal::CharV(_)
-            | SteelVal::Void
-            | SteelVal::StringV(_)
-            | SteelVal::FuncV(_)
-            | SteelVal::SymbolV(_)
-            | SteelVal::FutureFunc(_)
-            | SteelVal::FutureV(_)
-            | SteelVal::BoxedFunction(_)
-            | SteelVal::MutFunc(_)
-            | SteelVal::BuiltIn(_)
-            | SteelVal::ByteVector(_)
-            | SteelVal::BigNum(_) => {}
-            _ => {
-                self.queue.push(value);
-            }
+        if steel_val_needs_gc_trace(&value) {
+            self.queue.push(value);
         }
     }
 
@@ -335,6 +363,7 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
     fn visit_custom_type(&mut self, custom_type: GcMut<Box<dyn CustomType>>) -> Self::Output {
         let mut queue = MarkAndSweepContext {
             queue: &mut self.queue,
+            visited_containers: rustc_hash::FxHashSet::default(),
             stats: MarkAndSweepStats::default(),
         };
 
@@ -365,6 +394,7 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
     fn visit_heap_allocated(&mut self, heap_ref: HeapRef<SteelVal>) -> Self::Output {
         let mut queue = MarkAndSweepContext {
             queue: &mut self.queue,
+            visited_containers: rustc_hash::FxHashSet::default(),
             stats: MarkAndSweepStats::default(),
         };
 
@@ -391,6 +421,7 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
     fn visit_mutable_vector(&mut self, vector: HeapRef<Vec<SteelVal>>) -> Self::Output {
         let mut queue = MarkAndSweepContext {
             queue: &mut self.queue,
+            visited_containers: rustc_hash::FxHashSet::default(),
             stats: MarkAndSweepStats::default(),
         };
 
@@ -415,13 +446,19 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
 
     fn visit_steel_struct(&mut self, steel_struct: Gc<UserDefinedStruct>) -> Self::Output {
         for field in steel_struct.fields.iter() {
-            self.push_back(field.clone());
+            if steel_val_needs_gc_trace(field) {
+                self.push_back(field.clone());
+            }
         }
     }
 
     fn visit_stream(&mut self, stream: Gc<LazyStream>) -> Self::Output {
-        self.push_back(stream.initial_value.clone());
-        self.push_back(stream.stream_thunk.clone());
+        if steel_val_needs_gc_trace(&stream.initial_value) {
+            self.push_back(stream.initial_value.clone());
+        }
+        if steel_val_needs_gc_trace(&stream.stream_thunk) {
+            self.push_back(stream.stream_thunk.clone());
+        }
     }
 
     fn visit_string(&mut self, _string: SteelString) -> Self::Output {}
@@ -429,11 +466,15 @@ impl BreadthFirstSearchSteelValVisitor for GlobalSlotRecycler {
     fn visit_symbol(&mut self, _symbol: SteelString) -> Self::Output {}
 
     fn visit_syntax_object(&mut self, syntax_object: Gc<Syntax>) -> Self::Output {
-        if let Some(raw) = syntax_object.raw.clone() {
-            self.push_back(raw);
+        if let Some(raw) = &syntax_object.raw {
+            if steel_val_needs_gc_trace(raw) {
+                self.push_back(raw.clone());
+            }
         }
 
-        self.push_back(syntax_object.syntax.clone());
+        if steel_val_needs_gc_trace(&syntax_object.syntax) {
+            self.push_back(syntax_object.syntax.clone());
+        }
     }
 
     fn visit_transducer(&mut self, transducer: Gc<Transducer>) -> Self::Output {
@@ -991,6 +1032,84 @@ fn free_list_continues_allocating_in_the_middle() {
     drop(right_half)
 }
 
+#[test]
+fn free_list_weak_collection_drops_dead_values() {
+    let mut free_list: FreeList<SteelVal> = FreeList::new();
+    let payload: SteelString = "dead-heap-value-should-drop".into();
+    assert_eq!(Gc::strong_count(&payload.0), 1);
+
+    let handle = free_list.allocate(SteelVal::StringV(payload.clone()));
+    assert_eq!(Gc::strong_count(&payload.0), 2);
+
+    drop(handle);
+    let dropped = free_list.weak_collection();
+    assert_eq!(dropped, 1);
+    assert_eq!(Gc::strong_count(&payload.0), 1);
+    assert_eq!(free_list.elements[0].read().value, SteelVal::Void);
+}
+
+#[test]
+fn free_list_sweep_drops_dead_values_and_updates_alloc_count() {
+    let mut free_list: FreeList<SteelVal> = FreeList::new();
+    let live_payload: SteelString = "live-payload".into();
+    let dead_payload: SteelString = "dead-payload".into();
+
+    let live_ref = free_list.allocate(SteelVal::StringV(live_payload.clone()));
+    let _dead_ref = free_list.allocate(SteelVal::StringV(dead_payload.clone()));
+    assert_eq!(Gc::strong_count(&live_payload.0), 2);
+    assert_eq!(Gc::strong_count(&dead_payload.0), 2);
+
+    free_list.mark_all_unreachable();
+    live_ref.strong_ptr().write().mark_reachable();
+    free_list.sweep();
+
+    assert_eq!(Gc::strong_count(&live_payload.0), 2);
+    assert_eq!(Gc::strong_count(&dead_payload.0), 1);
+    assert_eq!(live_ref.get(), SteelVal::StringV(live_payload));
+    assert_eq!(free_list.alloc_count, free_list.elements.len() - 1);
+}
+
+#[test]
+fn free_list_post_sweep_resize_gates_grow_and_compacts_bloated_heap() {
+    assert_eq!(FreeList::<SteelVal>::EXTEND_CHUNK, 4096);
+
+    // 1. Occupancy <= 0.60 and len <= 65_536: must NOT grow, must reset cursor to first free slot.
+    let mut free_list: FreeList<SteelVal> = FreeList::new();
+    let initial_len = free_list.elements.len();
+    let live_count = initial_len / 2;
+    let mut handles: Vec<_> = (0..live_count)
+        .map(|i| free_list.allocate(SteelVal::IntV(i as isize)))
+        .collect();
+    // Free slot 0 so first free slot is 0.
+    handles.remove(0);
+    free_list.weak_collection();
+    free_list.post_sweep_resize();
+    assert_eq!(free_list.elements.len(), initial_len);
+    assert_eq!(free_list.cursor, 0);
+    assert!(!free_list.elements[free_list.cursor].read().is_reachable());
+
+    // 2. Occupancy > 0.60: must grow.
+    let target_live = ((initial_len as f64) * 0.70) as usize;
+    while handles.len() < target_live {
+        handles.push(free_list.allocate(SteelVal::IntV(handles.len() as isize)));
+    }
+    free_list.post_sweep_resize();
+    assert!(free_list.elements.len() > initial_len);
+
+    // 3. Bloated heap (> 65_536 slots) with occupancy < 0.25: must compact.
+    while free_list.elements.len() <= 65_536 {
+        free_list.grow();
+    }
+    let bloated_len = free_list.elements.len();
+    assert!(bloated_len > 65_536);
+    assert!(free_list.percent_full() < 0.25);
+    free_list.post_sweep_resize();
+    assert!(free_list.elements.len() < bloated_len);
+    assert!(free_list.elements.len() <= 65_536);
+    assert!(!free_list.elements[free_list.cursor].read().is_reachable());
+    drop(handles);
+}
+
 #[cfg(feature = "sync")]
 #[test]
 fn parallel_mark_counts_each_slot_exactly_once() {
@@ -1014,9 +1133,11 @@ fn parallel_mark_counts_each_slot_exactly_once() {
             std::thread::spawn(move || {
                 let queue = crossbeam_queue::SegQueue::new();
                 let mut local_queue = Vec::new();
+                let mut visited_containers = rustc_hash::FxHashSet::default();
                 let mut ctx = MarkAndSweepContextRefQueue {
                     local_queue: &mut local_queue,
                     queue: &queue,
+                    visited_containers: &mut visited_containers,
                     stats: MarkAndSweepStats::default(),
                 };
 
@@ -1038,11 +1159,267 @@ fn parallel_mark_counts_each_slot_exactly_once() {
     }
 }
 
+#[test]
+fn free_list_post_sweep_headroom_scales_proportionally_to_live_set() {
+    let mut free_list: FreeList<SteelVal> = FreeList::new();
+    let live_count = 6_000;
+    // Grow heap so total capacity is around 10_000..11_000 (occupancy ~0.55..0.60,
+    // which is <= GROW_OCCUPANCY_THRESHOLD (0.60) but has alloc_count < live_count).
+    let mut handles: Vec<_> = (0..live_count)
+        .map(|i| free_list.allocate(SteelVal::IntV(i as isize)))
+        .collect();
+    // Ensure occupancy is between 0.51 and 0.60 so alloc_count < live_count.
+    while free_list.percent_full() > 0.60 {
+        free_list.grow_by(1024);
+    }
+    // Trim extra free slots by allocating and dropping? Instead allocate up to ~55% full.
+    let target_live = ((free_list.elements.len() as f64) * 0.55) as usize;
+    while handles.len() < target_live {
+        handles.push(free_list.allocate(SteelVal::IntV(handles.len() as isize)));
+    }
+    let current_live = free_list.elements.len() - free_list.alloc_count;
+    assert!(current_live >= live_count);
+    assert!(free_list.percent_full() <= 0.60);
+    assert!(free_list.alloc_count < current_live);
+
+    free_list.post_sweep_resize();
+    assert!(
+        free_list.alloc_count >= current_live,
+        "expected post-sweep free headroom ({}) >= live_count ({})",
+        free_list.alloc_count,
+        current_live
+    );
+
+    // Compaction of a bloated heap must also preserve proportional headroom >= live_count.
+    while free_list.elements.len() <= 65_536 || free_list.percent_full() >= 0.25 {
+        free_list.grow();
+    }
+    let bloated_len = free_list.elements.len();
+    free_list.post_sweep_resize();
+    assert!(free_list.elements.len() < bloated_len);
+    assert!(
+        free_list.alloc_count >= current_live,
+        "expected post-compaction free headroom ({}) >= live_count ({})",
+        free_list.alloc_count,
+        current_live
+    );
+    drop(handles);
+}
+
+#[test]
+fn mark_and_sweep_context_dedups_shared_containers_and_preserves_soundness() {
+    let mut free_list: FreeList<SteelVal> = FreeList::new();
+    let map_ref = free_list.allocate(SteelVal::IntV(1));
+    let set_ref = free_list.allocate(SteelVal::IntV(2));
+    let vec_ref = free_list.allocate(SteelVal::IntV(3));
+    let struct_ref = free_list.allocate(SteelVal::IntV(4));
+    let dead_ref = free_list.allocate(SteelVal::IntV(99));
+
+    let mut hm = super::HashMap::new();
+    hm.insert(SteelVal::IntV(10), SteelVal::HeapAllocated(map_ref.clone()));
+    for i in 0..20 {
+        hm.insert(SteelVal::IntV(100 + i), SteelVal::IntV(200 + i));
+    }
+    let shared_map = SteelVal::HashMapV(SteelHashMap(Gc::new(hm)));
+
+    let mut hs = super::HashSet::new();
+    hs.insert(SteelVal::HeapAllocated(set_ref.clone()));
+    for i in 0..20 {
+        hs.insert(SteelVal::IntV(300 + i));
+    }
+    let shared_set = SteelVal::HashSetV(SteelHashSet(Gc::new(hs)));
+
+    let mut hv = super::Vector::new();
+    hv.push_back(SteelVal::HeapAllocated(vec_ref.clone()));
+    for i in 0..20 {
+        hv.push_back(SteelVal::IntV(400 + i));
+    }
+    let shared_vec = SteelVal::VectorV(SteelVector(Gc::new(hv)));
+
+    let (_, struct_desc) = super::structs::make_struct_singleton("gc-dedup-test-struct");
+    let mut struct_fields: super::recycler::Recycle<smallvec::SmallVec<[SteelVal; 4]>> =
+        super::recycler::Recycle::new();
+    struct_fields.push(SteelVal::HeapAllocated(struct_ref.clone()));
+    for i in 0..20 {
+        struct_fields.push(SteelVal::IntV(500 + i));
+    }
+    let shared_struct = SteelVal::CustomStruct(Gc::new(UserDefinedStruct {
+        fields: struct_fields,
+        type_descriptor: struct_desc,
+    }));
+
+    // Run two full GC cycles to verify both dedup savings and per-cycle reset soundness.
+    for _cycle in 0..2 {
+        free_list.mark_all_unreachable();
+
+        let mut queue = Vec::new();
+        let mut ctx = MarkAndSweepContext {
+            queue: &mut queue,
+            visited_containers: rustc_hash::FxHashSet::default(),
+            stats: MarkAndSweepStats::default(),
+        };
+
+        for _ in 0..10 {
+            ctx.push_back(shared_map.clone());
+            ctx.push_back(shared_set.clone());
+            ctx.push_back(shared_vec.clone());
+            ctx.push_back(shared_struct.clone());
+        }
+        ctx.visit();
+
+        assert!(map_ref.strong_ptr().read().is_reachable());
+        assert!(set_ref.strong_ptr().read().is_reachable());
+        assert!(vec_ref.strong_ptr().read().is_reachable());
+        assert!(struct_ref.strong_ptr().read().is_reachable());
+        assert!(!dead_ref.strong_ptr().read().is_reachable());
+
+        // 40 root container pushes + 4 HeapAllocated children = 44 traced objects.
+        // Without dedup and leaf filtering, this would be 40 + 10*(42+21+21+1) = 890.
+        assert_eq!(ctx.stats.object_count, 44);
+    }
+}
+
+#[test]
+fn steel_val_needs_gc_trace_classifies_leaves_and_containers() {
+    assert!(!steel_val_needs_gc_trace(&SteelVal::BoolV(true)));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::NumV(3.14)));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::IntV(42)));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::Rational(
+        Rational32::new(1, 2)
+    )));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::BigRational(Gc::new(
+        BigRational::new(BigInt::from(1), BigInt::from(3))
+    ))));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::BigNum(Gc::new(
+        BigInt::from(123456)
+    ))));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::Complex(Gc::new(
+        SteelComplex::new(SteelVal::IntV(1), SteelVal::IntV(2))
+    ))));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::CharV('a')));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::Void));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::StringV("hi".into())));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::SymbolV("sym".into())));
+    assert!(!steel_val_needs_gc_trace(&SteelVal::ByteVector(
+        crate::rvals::SteelByteVector::new(vec![1, 2, 3])
+    )));
+
+    let mut free_list: FreeList<SteelVal> = FreeList::new();
+    let heap_ref = free_list.allocate(SteelVal::IntV(7));
+    let mut vec_free_list: FreeList<Vec<SteelVal>> = FreeList::new();
+    let mut_vec_ref = vec_free_list.allocate(vec![SteelVal::IntV(8)]);
+
+    assert!(steel_val_needs_gc_trace(&SteelVal::HeapAllocated(heap_ref)));
+    assert!(steel_val_needs_gc_trace(&SteelVal::MutableVector(
+        mut_vec_ref
+    )));
+    assert!(steel_val_needs_gc_trace(&SteelVal::VectorV(SteelVector(
+        Gc::new(super::Vector::new())
+    ))));
+    assert!(steel_val_needs_gc_trace(&SteelVal::HashMapV(SteelHashMap(
+        Gc::new(super::HashMap::new())
+    ))));
+    assert!(steel_val_needs_gc_trace(&SteelVal::HashSetV(SteelHashSet(
+        Gc::new(super::HashSet::new())
+    ))));
+    let (custom_struct_val, _) = super::structs::make_struct_singleton("gc-trace-test-struct");
+    assert!(steel_val_needs_gc_trace(&custom_struct_val));
+    assert!(steel_val_needs_gc_trace(&SteelVal::ListV(
+        vec![SteelVal::IntV(1)].into()
+    )));
+    assert!(steel_val_needs_gc_trace(&SteelVal::Boxed(Gc::new_mut(
+        SteelVal::IntV(1)
+    ))));
+    assert!(steel_val_needs_gc_trace(&SteelVal::Pair(Gc::new(
+        super::lists::Pair::cons(SteelVal::IntV(1), SteelVal::IntV(2))
+    ))));
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn mark_and_sweep_ref_queue_dedups_shared_containers_across_cycles() {
+    let mut free_list: FreeList<SteelVal> = FreeList::new();
+    let map_ref = free_list.allocate(SteelVal::IntV(1));
+    let set_ref = free_list.allocate(SteelVal::IntV(2));
+    let vec_ref = free_list.allocate(SteelVal::IntV(3));
+    let struct_ref = free_list.allocate(SteelVal::IntV(4));
+    let dead_ref = free_list.allocate(SteelVal::IntV(99));
+
+    let mut hm = super::HashMap::new();
+    hm.insert(SteelVal::IntV(10), SteelVal::HeapAllocated(map_ref.clone()));
+    for i in 0..20 {
+        hm.insert(SteelVal::IntV(100 + i), SteelVal::IntV(200 + i));
+    }
+    let shared_map = SteelVal::HashMapV(SteelHashMap(Gc::new(hm)));
+
+    let mut hs = super::HashSet::new();
+    hs.insert(SteelVal::HeapAllocated(set_ref.clone()));
+    for i in 0..20 {
+        hs.insert(SteelVal::IntV(300 + i));
+    }
+    let shared_set = SteelVal::HashSetV(SteelHashSet(Gc::new(hs)));
+
+    let mut hv = super::Vector::new();
+    hv.push_back(SteelVal::HeapAllocated(vec_ref.clone()));
+    for i in 0..20 {
+        hv.push_back(SteelVal::IntV(400 + i));
+    }
+    let shared_vec = SteelVal::VectorV(SteelVector(Gc::new(hv)));
+
+    let (_, struct_desc) = super::structs::make_struct_singleton("gc-dedup-test-struct");
+    let mut struct_fields: super::recycler::Recycle<smallvec::SmallVec<[SteelVal; 4]>> =
+        super::recycler::Recycle::new();
+    struct_fields.push(SteelVal::HeapAllocated(struct_ref.clone()));
+    for i in 0..20 {
+        struct_fields.push(SteelVal::IntV(500 + i));
+    }
+    let shared_struct = SteelVal::CustomStruct(Gc::new(UserDefinedStruct {
+        fields: struct_fields,
+        type_descriptor: struct_desc,
+    }));
+
+    // Reuse visited_containers across cycles with clear(), matching ParallelMarker workers.
+    let mut visited_containers = rustc_hash::FxHashSet::default();
+    let mut local_queue = Vec::with_capacity(256);
+
+    for _cycle in 0..2 {
+        free_list.mark_all_unreachable();
+        visited_containers.clear();
+        let queue = crossbeam_queue::SegQueue::new();
+
+        let mut ctx = MarkAndSweepContextRefQueue {
+            local_queue: &mut local_queue,
+            queue: &queue,
+            visited_containers: &mut visited_containers,
+            stats: MarkAndSweepStats::default(),
+        };
+
+        for _ in 0..10 {
+            ctx.push_back(&shared_map);
+            ctx.push_back(&shared_set);
+            ctx.push_back(&shared_vec);
+            ctx.push_back(&shared_struct);
+        }
+        ctx.visit();
+
+        assert!(map_ref.strong_ptr().read().is_reachable());
+        assert!(set_ref.strong_ptr().read().is_reachable());
+        assert!(vec_ref.strong_ptr().read().is_reachable());
+        assert!(struct_ref.strong_ptr().read().is_reachable());
+        assert!(!dead_ref.strong_ptr().read().is_reachable());
+
+        assert_eq!(ctx.stats.object_count, 44);
+    }
+}
+
 #[cfg(feature = "sync")]
 impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
     // TODO: Calculate the overhead!
     // How big is this?
-    const EXTEND_CHUNK: usize = 256 * 100;
+    const EXTEND_CHUNK: usize = 4096;
+    const GROW_OCCUPANCY_THRESHOLD: f64 = 0.60;
+    const COMPACT_OCCUPANCY_THRESHOLD: f64 = 0.25;
+    const COMPACT_MIN_LEN: usize = 65_536;
 
     fn new() -> Self {
         // #[cfg(feature = "sync")]
@@ -1223,7 +1600,7 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
 
                 if guard.reachable {
                     guard.reachable = false;
-                    // Reset the values as well?
+                    guard.value = T::empty();
                     amount_dropped += 1;
                 }
             }
@@ -1233,6 +1610,50 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
         log::debug!(target: "gc", "Free count after weak collection: {}", self.alloc_count);
 
         amount_dropped
+    }
+
+    fn sweep(&mut self) {
+        let mut free_count = 0;
+        for element in &mut self.elements {
+            let mut guard = element.write();
+            if !guard.is_reachable() {
+                guard.value = T::empty();
+                free_count += 1;
+            }
+        }
+        self.alloc_count = free_count;
+    }
+
+    fn reset_cursor_to_first_free(&mut self) {
+        if let Some(first_free) = self.elements.iter().position(|x| !x.read().is_reachable()) {
+            self.cursor = first_free;
+        } else {
+            self.grow();
+        }
+    }
+
+    fn post_sweep_resize(&mut self) {
+        let occupancy = self.percent_full();
+        let live_count = self.elements.len().saturating_sub(self.alloc_count);
+        let target_headroom = live_count;
+
+        if self.is_heap_full()
+            || occupancy > Self::GROW_OCCUPANCY_THRESHOLD
+            || self.alloc_count < target_headroom
+        {
+            if self.grow_count > RESET_LIMIT {
+                self.compact_with_headroom(Self::EXTEND_CHUNK.max(target_headroom));
+            } else {
+                let deficit = target_headroom.saturating_sub(self.alloc_count);
+                self.grow_by(Self::EXTEND_CHUNK.max(deficit));
+            }
+        } else if occupancy < Self::COMPACT_OCCUPANCY_THRESHOLD
+            && self.elements.len() > Self::COMPACT_MIN_LEN
+        {
+            self.compact_with_headroom(Self::EXTEND_CHUNK.max(target_headroom));
+        } else {
+            self.reset_cursor_to_first_free();
+        }
     }
 
     // Full weak collection
@@ -1253,6 +1674,10 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
     // Compact every once in a while
     // TODO: Move this on to its own thread
     fn compact(&mut self) {
+        self.compact_with_headroom(Self::EXTEND_CHUNK);
+    }
+
+    fn compact_with_headroom(&mut self, min_headroom: usize) {
         #[cfg(feature = "sync")]
         if let Some(sender) = &self.forward {
             sender.send(core::mem::take(&mut self.elements)).unwrap();
@@ -1269,9 +1694,11 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
         }
 
         log::debug!(target: "gc", "Heap size after compaction: {}", self.elements.len());
+        let live_count = self.elements.len();
+        let headroom = min_headroom.max(live_count);
         self.alloc_count = 0;
         self.grow_count = 0;
-        self.extend_heap();
+        self.grow_by(headroom);
         #[cfg(debug_assertions)]
         {
             assert!(!self.elements[self.cursor].read().is_reachable());
@@ -1287,7 +1714,10 @@ impl<T: HeapAble + Sync + Send + 'static> FreeList<T> {
 impl<T: HeapAble + 'static> FreeList<T> {
     // TODO: Calculate the overhead!
     // How big is this?
-    const EXTEND_CHUNK: usize = 256 * 100;
+    const EXTEND_CHUNK: usize = 4096;
+    const GROW_OCCUPANCY_THRESHOLD: f64 = 0.60;
+    const COMPACT_OCCUPANCY_THRESHOLD: f64 = 0.25;
+    const COMPACT_MIN_LEN: usize = 65_536;
 
     fn new() -> Self {
         #[cfg(feature = "sync")]
@@ -1338,10 +1768,10 @@ impl<T: HeapAble + 'static> FreeList<T> {
         self.alloc_count == 0
     }
 
-    fn grow(&mut self) {
+    fn grow_by(&mut self, amount: usize) {
         // let now = crate::time::Instant::now();
         // Can probably make this a lot bigger
-        let current = self.elements.len().max(Self::EXTEND_CHUNK);
+        let current = self.elements.len().max(amount);
 
         self.cursor = self.elements.len();
 
@@ -1370,6 +1800,10 @@ impl<T: HeapAble + 'static> FreeList<T> {
         {
             assert!(!self.elements[self.cursor].read().is_reachable());
         }
+    }
+
+    fn grow(&mut self) {
+        self.grow_by(Self::EXTEND_CHUNK);
     }
 
     // Extend the heap
@@ -1462,6 +1896,7 @@ impl<T: HeapAble + 'static> FreeList<T> {
 
                 if guard.reachable {
                     guard.reachable = false;
+                    guard.value = T::empty();
                     amount_dropped += 1;
                 }
             }
@@ -1471,6 +1906,50 @@ impl<T: HeapAble + 'static> FreeList<T> {
         log::debug!(target: "gc", "Free count after weak collection: {}", self.alloc_count);
 
         amount_dropped
+    }
+
+    fn sweep(&mut self) {
+        let mut free_count = 0;
+        for element in &mut self.elements {
+            let mut guard = element.write();
+            if !guard.is_reachable() {
+                guard.value = T::empty();
+                free_count += 1;
+            }
+        }
+        self.alloc_count = free_count;
+    }
+
+    fn reset_cursor_to_first_free(&mut self) {
+        if let Some(first_free) = self.elements.iter().position(|x| !x.read().is_reachable()) {
+            self.cursor = first_free;
+        } else {
+            self.grow();
+        }
+    }
+
+    fn post_sweep_resize(&mut self) {
+        let occupancy = self.percent_full();
+        let live_count = self.elements.len().saturating_sub(self.alloc_count);
+        let target_headroom = live_count;
+
+        if self.is_heap_full()
+            || occupancy > Self::GROW_OCCUPANCY_THRESHOLD
+            || self.alloc_count < target_headroom
+        {
+            if self.grow_count > RESET_LIMIT {
+                self.compact_with_headroom(Self::EXTEND_CHUNK.max(target_headroom));
+            } else {
+                let deficit = target_headroom.saturating_sub(self.alloc_count);
+                self.grow_by(Self::EXTEND_CHUNK.max(deficit));
+            }
+        } else if occupancy < Self::COMPACT_OCCUPANCY_THRESHOLD
+            && self.elements.len() > Self::COMPACT_MIN_LEN
+        {
+            self.compact_with_headroom(Self::EXTEND_CHUNK.max(target_headroom));
+        } else {
+            self.reset_cursor_to_first_free();
+        }
     }
 
     // Full weak collection
@@ -1491,6 +1970,10 @@ impl<T: HeapAble + 'static> FreeList<T> {
     // Compact every once in a while
     // TODO: Move this on to its own thread
     fn compact(&mut self) {
+        self.compact_with_headroom(Self::EXTEND_CHUNK);
+    }
+
+    fn compact_with_headroom(&mut self, min_headroom: usize) {
         #[cfg(feature = "sync")]
         if let Some(sender) = &self.forward {
             sender.send(core::mem::take(&mut self.elements)).unwrap();
@@ -1507,9 +1990,11 @@ impl<T: HeapAble + 'static> FreeList<T> {
         }
 
         log::debug!(target: "gc", "Heap size after compaction: {}", self.elements.len());
+        let live_count = self.elements.len();
+        let headroom = min_headroom.max(live_count);
         self.alloc_count = 0;
         self.grow_count = 0;
-        self.extend_heap();
+        self.grow_by(headroom);
         #[cfg(debug_assertions)]
         {
             assert!(!self.elements[self.cursor].read().is_reachable());
@@ -1773,7 +2258,7 @@ impl Heap {
                 self.vector_free_list.mark_all_unreachable();
 
                 // Just reset the counter
-                let stats = self.mark_and_sweep_new(
+                let _stats = self.mark_and_sweep_new(
                     Some(value.clone()),
                     core::iter::empty(),
                     roots,
@@ -1783,25 +2268,9 @@ impl Heap {
                     synchronizer,
                 );
 
-                self.memory_free_list.alloc_count = self
-                    .memory_free_list
-                    .elements
-                    .len()
-                    .saturating_sub(stats.memory_reached_count);
-
-                self.vector_free_list.alloc_count = self
-                    .vector_free_list
-                    .elements
-                    .len()
-                    .saturating_sub(stats.vector_reached_count);
-
-                // Estimate what that memory size is?
-                if self.memory_free_list.grow_count > RESET_LIMIT {
-                    // Compact the free list.
-                    self.memory_free_list.compact();
-                } else {
-                    self.memory_free_list.grow();
-                }
+                self.memory_free_list.sweep();
+                self.vector_free_list.sweep();
+                self.memory_free_list.post_sweep_resize();
 
                 // synchronizer.resume_threads();
 
@@ -1874,7 +2343,7 @@ impl Heap {
                 self.vector_free_list.mark_all_unreachable();
                 self.memory_free_list.mark_all_unreachable();
 
-                let stats = self.mark_and_sweep_new(
+                let _stats = self.mark_and_sweep_new(
                     None,
                     values.iter().cloned(),
                     roots,
@@ -1884,26 +2353,9 @@ impl Heap {
                     synchronizer,
                 );
 
-                self.vector_free_list.alloc_count = self
-                    .vector_free_list
-                    .elements
-                    .len()
-                    .saturating_sub(stats.vector_reached_count);
-
-                self.memory_free_list.alloc_count = self
-                    .memory_free_list
-                    .elements
-                    .len()
-                    .saturating_sub(stats.memory_reached_count);
-
-                // if !self.vector_free_list.has_sufficient_memory_pressure() {
-                // if self.vector_free_list.percent_full() > 0.75 {
-                if self.vector_free_list.grow_count > RESET_LIMIT {
-                    // Compact the free list.
-                    self.vector_free_list.compact();
-                } else {
-                    self.vector_free_list.grow();
-                }
+                self.vector_free_list.sweep();
+                self.memory_free_list.sweep();
+                self.vector_free_list.post_sweep_resize();
 
                 self.vector_free_list.should_run_weak = true;
 
@@ -1949,7 +2401,7 @@ impl Heap {
                 self.vector_free_list.mark_all_unreachable();
                 self.memory_free_list.mark_all_unreachable();
 
-                let stats = self.mark_and_sweep_new(
+                let _stats = self.mark_and_sweep_new(
                     None,
                     values.clone(),
                     roots,
@@ -1959,25 +2411,9 @@ impl Heap {
                     synchronizer,
                 );
 
-                self.vector_free_list.alloc_count = self
-                    .vector_free_list
-                    .elements
-                    .len()
-                    .saturating_sub(stats.vector_reached_count);
-
-                self.memory_free_list.alloc_count = self
-                    .memory_free_list
-                    .elements
-                    .len()
-                    .saturating_sub(stats.memory_reached_count);
-
-                // if self.vector_free_list.percent_full() > 0.75 {
-                if self.vector_free_list.grow_count > RESET_LIMIT {
-                    // Compact the free list.
-                    self.vector_free_list.compact();
-                } else {
-                    self.vector_free_list.grow();
-                }
+                self.vector_free_list.sweep();
+                self.memory_free_list.sweep();
+                self.vector_free_list.post_sweep_resize();
 
                 self.vector_free_list.should_run_weak = true;
 
@@ -1988,6 +2424,49 @@ impl Heap {
         }
 
         self.vector_free_list.allocate_vec(values)
+    }
+
+    pub fn collect_and_compact<'a>(
+        &mut self,
+        roots: &'a [SteelVal],
+        live_functions: impl Iterator<Item = &'a ByteCodeLambda>,
+        globals: &'a [SteelVal],
+        tls: &'a [SteelVal],
+        synchronizer: &'a mut Synchronizer,
+    ) {
+        #[cfg(feature = "biased")]
+        {
+            steel_rc::QueueHandle::run_explicit_merge();
+        }
+
+        self.memory_free_list.mark_all_unreachable();
+        self.vector_free_list.mark_all_unreachable();
+
+        let _stats = self.mark_and_sweep_new(
+            None,
+            core::iter::empty(),
+            roots,
+            live_functions,
+            globals,
+            tls,
+            synchronizer,
+        );
+
+        self.memory_free_list.sweep();
+        self.vector_free_list.sweep();
+
+        self.memory_free_list.compact_with_headroom(256);
+        self.vector_free_list.compact_with_headroom(256);
+
+        self.mark_and_sweep_queue.clear();
+        self.mark_and_sweep_queue.shrink_to_fit();
+    }
+
+    pub fn slot_counts(&self) -> (usize, usize) {
+        (
+            self.memory_free_list.elements.len(),
+            self.vector_free_list.elements.len(),
+        )
     }
 
     fn mark_and_sweep_new<'a>(
@@ -2051,6 +2530,7 @@ impl Heap {
 
         let mut context = MarkAndSweepContext {
             queue: &mut self.mark_and_sweep_queue,
+            visited_containers: rustc_hash::FxHashSet::default(),
             stats: MarkAndSweepStats::default(),
         };
 
@@ -2061,30 +2541,42 @@ impl Heap {
         }
 
         if let Some(root_value) = root_value {
-            context.push_back(root_value);
+            if steel_val_needs_gc_trace(&root_value) {
+                context.push_back(root_value);
+            }
         }
 
         for value in root_vector {
-            context.push_back(value.clone());
+            if steel_val_needs_gc_trace(&value) {
+                context.push_back(value);
+            }
         }
 
         for root in tls {
-            context.push_back(root.clone());
+            if steel_val_needs_gc_trace(root) {
+                context.push_back(root.clone());
+            }
         }
 
         log::debug!(target: "gc", "Roots size: {}", roots.len());
         for root in roots {
-            context.push_back(root.clone());
+            if steel_val_needs_gc_trace(root) {
+                context.push_back(root.clone());
+            }
         }
 
         log::debug!(target: "gc", "Globals size: {}", globals.len());
         for root in globals {
-            context.push_back(root.clone());
+            if steel_val_needs_gc_trace(root) {
+                context.push_back(root.clone());
+            }
         }
 
         for function in function_stack {
             for value in function.captures() {
-                context.push_back(value.clone());
+                if steel_val_needs_gc_trace(value) {
+                    context.push_back(value.clone());
+                }
             }
         }
 
@@ -2095,16 +2587,21 @@ impl Heap {
                 .unwrap()
                 .roots
                 .values()
-                .for_each(|value| context.push_back(value.clone()))
+                .for_each(|value| {
+                    if steel_val_needs_gc_trace(value) {
+                        context.push_back(value.clone());
+                    }
+                })
         }
 
         #[cfg(not(feature = "sync"))]
         {
             ROOTS.with(|x| {
-                x.borrow()
-                    .roots
-                    .values()
-                    .for_each(|value| context.push_back(value.clone()))
+                x.borrow().roots.values().for_each(|value| {
+                    if steel_val_needs_gc_trace(value) {
+                        context.push_back(value.clone());
+                    }
+                })
             });
         }
 
@@ -2167,12 +2664,15 @@ impl ParallelMarker {
                 let cloned_queue = cloned_queue;
                 // This... might be too big?
                 let mut local_queue = Vec::with_capacity(4096);
+                let mut visited_containers = rustc_hash::FxHashSet::default();
                 for _ in receiver {
                     let now = crate::time::Instant::now();
+                    visited_containers.clear();
 
                     let mut context = MarkAndSweepContextRefQueue {
                         queue: &cloned_queue,
                         local_queue: &mut local_queue,
+                        visited_containers: &mut visited_containers,
                         stats: MarkAndSweepStats::default(),
                     };
 
@@ -2367,6 +2867,7 @@ impl<T: Clone + core::fmt::Debug + PartialEq + Eq> HeapAllocated<T> {
 
 pub struct MarkAndSweepContext<'a> {
     queue: &'a mut Vec<SteelVal>,
+    visited_containers: rustc_hash::FxHashSet<usize>,
     stats: MarkAndSweepStats,
 }
 
@@ -2385,7 +2886,10 @@ impl<'a> MarkAndSweepContext<'a> {
 
         self.stats.memory_reached_count += 1;
 
-        self.push_back(heap_ref.read().value.clone());
+        let guard = heap_ref.read();
+        if steel_val_needs_gc_trace(&guard.value) {
+            self.push_back(guard.value.clone());
+        }
     }
 
     // Visit the heap vector, mark it as visited!
@@ -2404,7 +2908,9 @@ impl<'a> MarkAndSweepContext<'a> {
         self.stats.vector_reached_count += 1;
 
         for value in heap_vector.read().value.iter() {
-            self.push_back(value.clone());
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value.clone());
+            }
         }
     }
 }
@@ -2434,6 +2940,7 @@ pub struct MarkAndSweepContextRefQueue<'a> {
     // Try to push on to local queue first.
     local_queue: &'a mut Vec<SteelValPointer>,
     queue: &'a crossbeam_queue::SegQueue<SteelValPointer>,
+    visited_containers: &'a mut rustc_hash::FxHashSet<usize>,
     stats: MarkAndSweepStats,
 }
 
@@ -2453,7 +2960,10 @@ impl<'a> MarkAndSweepContextRefQueue<'a> {
 
         self.stats.memory_reached_count += 1;
 
-        self.push_back(&heap_ref.read().value);
+        let guard = heap_ref.read();
+        if steel_val_needs_gc_trace(&guard.value) {
+            self.push_back(&guard.value);
+        }
     }
 
     // Visit the heap vector, mark it as visited!
@@ -2472,7 +2982,9 @@ impl<'a> MarkAndSweepContextRefQueue<'a> {
         self.stats.vector_reached_count += 1;
 
         for value in heap_vector.read().value.iter() {
-            self.push_back(value);
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value);
+            }
         }
     }
 
@@ -2612,29 +3124,11 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     }
 
     fn push_back(&mut self, value: SteelVal) {
-        self.stats.object_count += 1;
-
-        // TODO: Determine if all numbers should push back.
-        match &value {
-            SteelVal::BoolV(_)
-            | SteelVal::NumV(_)
-            | SteelVal::IntV(_)
-            | SteelVal::CharV(_)
-            | SteelVal::Void
-            | SteelVal::StringV(_)
-            | SteelVal::FuncV(_)
-            | SteelVal::SymbolV(_)
-            | SteelVal::FutureFunc(_)
-            | SteelVal::FutureV(_)
-            | SteelVal::BoxedFunction(_)
-            | SteelVal::MutFunc(_)
-            | SteelVal::BuiltIn(_)
-            | SteelVal::ByteVector(_)
-            | SteelVal::BigNum(_) => (),
-            _ => {
-                self.queue.push(value);
-            }
+        if !steel_val_needs_gc_trace(&value) {
+            return;
         }
+        self.stats.object_count += 1;
+        self.queue.push(value);
     }
 
     fn visit_bytevector(&mut self, _bytevector: crate::rvals::SteelByteVector) -> Self::Output {}
@@ -2644,10 +3138,16 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     fn visit_boxed_function(&mut self, _function: Gc<BoxedDynFunction>) -> Self::Output {}
     // TODO: Revisit this when the boxed iterator is cleaned up
     fn visit_boxed_iterator(&mut self, iterator: GcMut<OpaqueIterator>) -> Self::Output {
-        self.push_back(iterator.read().root.clone());
+        let guard = iterator.read();
+        if steel_val_needs_gc_trace(&guard.root) {
+            self.push_back(guard.root.clone());
+        }
     }
     fn visit_boxed_value(&mut self, boxed_value: GcMut<SteelVal>) -> Self::Output {
-        self.push_back(boxed_value.read().clone());
+        let guard = boxed_value.read();
+        if steel_val_needs_gc_trace(&guard) {
+            self.push_back(guard.clone());
+        }
     }
 
     fn visit_builtin_function(&mut self, _function: BuiltInSignature) -> Self::Output {}
@@ -2659,11 +3159,15 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
         // }
 
         for capture in closure.captures() {
-            self.push_back(capture.clone());
+            if steel_val_needs_gc_trace(capture) {
+                self.push_back(capture.clone());
+            }
         }
 
         if let Some(contract) = closure.get_contract_information().as_ref() {
-            self.push_back(contract.clone());
+            if steel_val_needs_gc_trace(contract) {
+                self.push_back(contract.clone());
+            }
         }
     }
     fn visit_continuation(&mut self, continuation: Continuation) -> Self::Output {
@@ -2724,15 +3228,33 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     fn visit_future_function(&mut self, _function: BoxedAsyncFunctionSignature) -> Self::Output {}
 
     fn visit_hash_map(&mut self, hashmap: SteelHashMap) -> Self::Output {
+        if !self
+            .visited_containers
+            .insert(&*hashmap.0 as *const _ as usize)
+        {
+            return;
+        }
         for (key, value) in hashmap.iter() {
-            self.push_back(key.clone());
-            self.push_back(value.clone());
+            if steel_val_needs_gc_trace(key) {
+                self.push_back(key.clone());
+            }
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value.clone());
+            }
         }
     }
 
     fn visit_hash_set(&mut self, hashset: SteelHashSet) -> Self::Output {
+        if !self
+            .visited_containers
+            .insert(&*hashset.0 as *const _ as usize)
+        {
+            return;
+        }
         for value in hashset.iter() {
-            self.push_back(value.clone());
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value.clone());
+            }
         }
     }
 
@@ -2741,8 +3263,16 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     }
 
     fn visit_immutable_vector(&mut self, vector: SteelVector) -> Self::Output {
+        if !self
+            .visited_containers
+            .insert(&*vector.0 as *const _ as usize)
+        {
+            return;
+        }
         for value in vector.iter() {
-            self.push_back(value.clone());
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value.clone());
+            }
         }
     }
     fn visit_int(&mut self, _int: isize) -> Self::Output {}
@@ -2751,7 +3281,9 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
 
     fn visit_list(&mut self, list: List<SteelVal>) -> Self::Output {
         for value in list {
-            self.push_back(value);
+            if steel_val_needs_gc_trace(&value) {
+                self.push_back(value);
+            }
         }
     }
 
@@ -2778,14 +3310,26 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     fn visit_reference_value(&mut self, _reference: Gc<OpaqueReference<'static>>) -> Self::Output {}
 
     fn visit_steel_struct(&mut self, steel_struct: Gc<UserDefinedStruct>) -> Self::Output {
+        if !self
+            .visited_containers
+            .insert(&*steel_struct as *const _ as usize)
+        {
+            return;
+        }
         for field in steel_struct.fields.iter() {
-            self.push_back(field.clone());
+            if steel_val_needs_gc_trace(field) {
+                self.push_back(field.clone());
+            }
         }
     }
 
     fn visit_stream(&mut self, stream: Gc<LazyStream>) -> Self::Output {
-        self.push_back(stream.initial_value.clone());
-        self.push_back(stream.stream_thunk.clone());
+        if steel_val_needs_gc_trace(&stream.initial_value) {
+            self.push_back(stream.initial_value.clone());
+        }
+        if steel_val_needs_gc_trace(&stream.stream_thunk) {
+            self.push_back(stream.stream_thunk.clone());
+        }
     }
 
     fn visit_string(&mut self, _string: SteelString) -> Self::Output {}
@@ -2793,11 +3337,15 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     fn visit_symbol(&mut self, _symbol: SteelString) -> Self::Output {}
 
     fn visit_syntax_object(&mut self, syntax_object: Gc<Syntax>) -> Self::Output {
-        if let Some(raw) = syntax_object.raw.clone() {
-            self.push_back(raw);
+        if let Some(raw) = &syntax_object.raw {
+            if steel_val_needs_gc_trace(raw) {
+                self.push_back(raw.clone());
+            }
         }
 
-        self.push_back(syntax_object.syntax.clone());
+        if steel_val_needs_gc_trace(&syntax_object.syntax) {
+            self.push_back(syntax_object.syntax.clone());
+        }
     }
 
     fn visit_transducer(&mut self, transducer: Gc<Transducer>) -> Self::Output {
@@ -2825,8 +3373,12 @@ impl<'a> BreadthFirstSearchSteelValVisitor for MarkAndSweepContext<'a> {
     fn visit_void(&mut self) -> Self::Output {}
 
     fn visit_pair(&mut self, pair: Gc<super::lists::Pair>) -> Self::Output {
-        self.push_back(pair.car());
-        self.push_back(pair.cdr());
+        if steel_val_needs_gc_trace(pair.car_ref()) {
+            self.push_back(pair.car());
+        }
+        if steel_val_needs_gc_trace(pair.cdr_ref()) {
+            self.push_back(pair.cdr());
+        }
     }
 }
 
@@ -2841,32 +3393,16 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     }
 
     fn push_back(&mut self, value: &SteelVal) {
+        if !steel_val_needs_gc_trace(value) {
+            return;
+        }
         self.stats.object_count += 1;
 
-        match value {
-            SteelVal::BoolV(_)
-            | SteelVal::NumV(_)
-            | SteelVal::IntV(_)
-            | SteelVal::CharV(_)
-            | SteelVal::Void
-            | SteelVal::StringV(_)
-            | SteelVal::FuncV(_)
-            | SteelVal::SymbolV(_)
-            | SteelVal::FutureFunc(_)
-            | SteelVal::FutureV(_)
-            | SteelVal::BoxedFunction(_)
-            | SteelVal::MutFunc(_)
-            | SteelVal::BuiltIn(_)
-            | SteelVal::ByteVector(_)
-            | SteelVal::BigNum(_) => (),
-            _ => {
-                if let Some(p) = SteelValPointer::from_value(value) {
-                    if self.local_queue.len() == self.local_queue.capacity() {
-                        self.queue.push(p);
-                    } else {
-                        self.local_queue.push(p);
-                    }
-                }
+        if let Some(p) = SteelValPointer::from_value(value) {
+            if self.local_queue.len() == self.local_queue.capacity() {
+                self.queue.push(p);
+            } else {
+                self.local_queue.push(p);
             }
         }
     }
@@ -2874,23 +3410,31 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     // TODO: Revisit this when the boxed iterator is cleaned up
     fn visit_boxed_iterator(&mut self, iterator: &MutContainer<OpaqueIterator>) -> Self::Output {
         let guard = iterator.read();
-        self.save(guard.root.clone());
-        self.push_back(&guard.root);
+        if steel_val_needs_gc_trace(&guard.root) {
+            self.save(guard.root.clone());
+            self.push_back(&guard.root);
+        }
     }
 
     fn visit_boxed_value(&mut self, boxed_value: &MutContainer<SteelVal>) -> Self::Output {
         let guard = boxed_value.read();
-        self.save(guard.clone());
-        self.push_back(&guard);
+        if steel_val_needs_gc_trace(&guard) {
+            self.save(guard.clone());
+            self.push_back(&guard);
+        }
     }
 
     fn visit_closure(&mut self, closure: &ByteCodeLambda) -> Self::Output {
         for capture in closure.captures() {
-            self.push_back(capture);
+            if steel_val_needs_gc_trace(capture) {
+                self.push_back(capture);
+            }
         }
 
         if let Some(contract) = closure.get_contract_information().as_ref() {
-            self.push_back(contract);
+            if steel_val_needs_gc_trace(contract) {
+                self.push_back(contract);
+            }
         }
     }
     fn visit_continuation(
@@ -2951,6 +3495,7 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
         let mut queue = Vec::new();
         let mut temporary_queue = MarkAndSweepContext {
             queue: &mut queue,
+            visited_containers: rustc_hash::FxHashSet::default(),
             stats: MarkAndSweepStats::default(),
         };
 
@@ -2963,21 +3508,35 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
         self.stats.vector_reached_count += temporary_queue.stats.vector_reached_count;
 
         for value in queue {
-            self.push_back(&value);
-            self.save(value);
+            if steel_val_needs_gc_trace(&value) {
+                self.push_back(&value);
+                self.save(value);
+            }
         }
     }
 
     fn visit_hash_map(&mut self, hashmap: &super::HashMap<SteelVal, SteelVal>) -> Self::Output {
+        if !self.visited_containers.insert(hashmap as *const _ as usize) {
+            return;
+        }
         for (key, value) in hashmap.iter() {
-            self.push_back(key);
-            self.push_back(value);
+            if steel_val_needs_gc_trace(key) {
+                self.push_back(key);
+            }
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value);
+            }
         }
     }
 
     fn visit_hash_set(&mut self, hashset: &super::HashSet<SteelVal>) -> Self::Output {
+        if !self.visited_containers.insert(hashset as *const _ as usize) {
+            return;
+        }
         for value in hashset.iter() {
-            self.push_back(value);
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value);
+            }
         }
     }
 
@@ -2986,15 +3545,22 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     }
 
     fn visit_immutable_vector(&mut self, vector: &Vector<SteelVal>) -> Self::Output {
+        if !self.visited_containers.insert(vector as *const _ as usize) {
+            return;
+        }
         for value in vector.iter() {
-            self.push_back(value);
+            if steel_val_needs_gc_trace(value) {
+                self.push_back(value);
+            }
         }
     }
     fn visit_list(&mut self, list: super::lists::CellPointer<SteelVal>) -> Self::Output {
         unsafe {
             super::lists::List::<SteelVal>::call_from_raw(list, |lst| {
                 for value in lst {
-                    self.push_back(value);
+                    if steel_val_needs_gc_trace(value) {
+                        self.push_back(value);
+                    }
                 }
             })
         }
@@ -3016,22 +3582,38 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     }
 
     fn visit_steel_struct(&mut self, steel_struct: &UserDefinedStruct) -> Self::Output {
+        if !self
+            .visited_containers
+            .insert(steel_struct as *const _ as usize)
+        {
+            return;
+        }
         for field in steel_struct.fields.iter() {
-            self.push_back(field);
+            if steel_val_needs_gc_trace(field) {
+                self.push_back(field);
+            }
         }
     }
 
     fn visit_stream(&mut self, stream: &LazyStream) -> Self::Output {
-        self.push_back(&stream.initial_value);
-        self.push_back(&stream.stream_thunk);
+        if steel_val_needs_gc_trace(&stream.initial_value) {
+            self.push_back(&stream.initial_value);
+        }
+        if steel_val_needs_gc_trace(&stream.stream_thunk) {
+            self.push_back(&stream.stream_thunk);
+        }
     }
 
     fn visit_syntax_object(&mut self, syntax_object: &Syntax) -> Self::Output {
         if let Some(raw) = &syntax_object.raw {
-            self.push_back(raw);
+            if steel_val_needs_gc_trace(raw) {
+                self.push_back(raw);
+            }
         }
 
-        self.push_back(&syntax_object.syntax);
+        if steel_val_needs_gc_trace(&syntax_object.syntax) {
+            self.push_back(&syntax_object.syntax);
+        }
     }
 
     fn visit_transducer(&mut self, transducer: &Transducer) -> Self::Output {
@@ -3057,7 +3639,11 @@ impl<'a> BreadthFirstSearchSteelValReferenceVisitor2<'a> for MarkAndSweepContext
     }
 
     fn visit_pair(&mut self, pair: &super::lists::Pair) -> Self::Output {
-        self.push_back(pair.car_ref());
-        self.push_back(pair.cdr_ref());
+        if steel_val_needs_gc_trace(pair.car_ref()) {
+            self.push_back(pair.car_ref());
+        }
+        if steel_val_needs_gc_trace(pair.cdr_ref()) {
+            self.push_back(pair.cdr_ref());
+        }
     }
 }
