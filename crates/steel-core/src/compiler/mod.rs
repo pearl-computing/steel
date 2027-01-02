@@ -8,3 +8,4 @@ pub mod passes;
 pub mod program;
 
 pub mod code_gen;
+pub mod scrutinizer;
