@@ -12,6 +12,8 @@ use super::{ffi::FFIModule, ffi::FFIWrappedModule};
 #[cfg(feature = "dylibs")]
 use super::dylib::DylibContainers;
 
+pub use crate::compiler::scrutinizer::{ScrutinyDiagnostic, ScrutinySeverity};
+
 use crate::{
     compiler::{
         compiler::{Compiler, SerializableCompiler},
@@ -40,7 +42,10 @@ use crate::{
         expander::SteelMacro,
         interner::{get_interner, take_interner, InternedString},
         kernel::{fresh_kernel_image, Kernel},
-        parser::{ParseError, Parser, Sources, SYNTAX_OBJECT_ID},
+        parser::{
+            lower_entire_ast, lower_macro_and_require_definitions, ParseError, Parser, Sources,
+            SYNTAX_OBJECT_ID,
+        },
     },
     rerrs::{back_trace, back_trace_to_string},
     rvals::{
@@ -2431,6 +2436,49 @@ impl Engine {
             }
         }
     }
+
+    /// Parses raw Steel Scheme source and runs Stage 1 static contract, arity, and
+    /// occurrence-typing scrutiny without invoking the VM.
+    pub fn scrutinize_source(&self, source: &str) -> Vec<ScrutinyDiagnostic> {
+        crate::compiler::scrutinizer::scrutinize_source(source)
+    }
+
+    /// Parses multiple Steel Scheme sources and runs Stage 1 static contract, arity, and
+    /// occurrence-typing scrutiny across the combined top-level expressions without invoking the VM.
+    pub fn scrutinize_sources(&self, sources: &[&str]) -> Vec<ScrutinyDiagnostic> {
+        let mut all_exprs = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        for src in sources {
+            let parsed: core::result::Result<Vec<ExprKind>, ParseError> =
+                Parser::new(src, SourceId::none())
+                    .without_lowering()
+                    .map(|x| x.and_then(lower_macro_and_require_definitions))
+                    .map(|res| {
+                        res.and_then(|mut expr| {
+                            if !matches!(expr, ExprKind::Macro(_)) {
+                                lower_entire_ast(&mut expr)?;
+                            }
+                            Ok(expr)
+                        })
+                    })
+                    .collect();
+            match parsed {
+                Ok(exprs) => all_exprs.extend(exprs),
+                Err(err) => diagnostics.push(ScrutinyDiagnostic {
+                    severity: ScrutinySeverity::Error,
+                    code: "parse-error",
+                    message: err.to_string(),
+                    span: err.span(),
+                }),
+            }
+        }
+
+        let mut scrutinizer = crate::compiler::scrutinizer::Scrutinizer::new();
+        scrutinizer.scrutinize_exprs(&all_exprs);
+        diagnostics.extend(scrutinizer.into_diagnostics());
+        diagnostics
+    }
 }
 
 // #[cfg(test)]
@@ -3064,6 +3112,176 @@ mod resolver_tests {
             err.to_string().contains("module not found"),
             "expected `foo` to be unresolvable, got: {}",
             err
+        );
+    }
+}
+
+#[cfg(test)]
+mod engine_scrutinizer_tests {
+    use super::*;
+
+    #[test]
+    fn scrutinize_source_reports_type_mismatch_on_broken_contract_call() {
+        let engine = Engine::new();
+        let diags = engine.scrutinize_source(
+            r#"
+            (define/contract (add-one x)
+              (->/c int? int?)
+              (+ x 1))
+            (add-one "oops")
+            "#,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "type-mismatch" && d.severity == ScrutinySeverity::Error),
+            "expected type-mismatch error diagnostic, got: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn scrutinize_source_reports_arity_mismatch() {
+        let engine = Engine::new();
+        let diags = engine.scrutinize_source(
+            r#"
+            (define (pair-sum a b) (+ a b))
+            (pair-sum 1)
+            "#,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "arity-mismatch" && d.severity == ScrutinySeverity::Error),
+            "expected arity-mismatch error diagnostic, got: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn scrutinize_source_reports_parse_error() {
+        let engine = Engine::new();
+        let diags = engine.scrutinize_source("(define (broken x)");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "parse-error" && d.severity == ScrutinySeverity::Error),
+            "expected parse-error diagnostic, got: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn scrutinize_source_accepts_valid_typed_contract_call() {
+        let engine = Engine::new();
+        let diags = engine.scrutinize_source(
+            r#"
+            (define/contract (add-one x)
+              (->/c int? int?)
+              (+ x 1))
+            (add-one 41)
+            "#,
+        );
+        assert!(
+            diags.is_empty(),
+            "expected no diagnostics for valid typed contract call, got: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn scrutinize_source_accepts_untyped_dynamic_scheme() {
+        let engine = Engine::new();
+        let diags = engine.scrutinize_source(
+            r#"
+            (define (identity x) x)
+            (identity "hello")
+            (identity 42)
+            "#,
+        );
+        assert!(
+            diags.is_empty(),
+            "expected no diagnostics for untyped dynamic Scheme, got: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn scrutinize_sources_checks_contracts_across_modules() {
+        let engine = Engine::new();
+        let mod_a = r#"
+            (define/contract (greet name)
+              (->/c string? string?)
+              name)
+        "#;
+        let bad_b = "(greet 123)";
+        let good_b = r#"(greet "world")"#;
+
+        let bad_diags = engine.scrutinize_sources(&[mod_a, bad_b]);
+        assert!(
+            bad_diags
+                .iter()
+                .any(|d| d.code == "type-mismatch" && d.severity == ScrutinySeverity::Error),
+            "expected cross-source type-mismatch diagnostic, got: {:?}",
+            bad_diags
+        );
+
+        let good_diags = engine.scrutinize_sources(&[mod_a, good_b]);
+        assert!(
+            good_diags.is_empty(),
+            "expected no diagnostics for valid cross-source call, got: {:?}",
+            good_diags
+        );
+
+        let parse_diags = engine.scrutinize_sources(&[mod_a, "(greet"]);
+        assert!(
+            parse_diags
+                .iter()
+                .any(|d| d.code == "parse-error" && d.severity == ScrutinySeverity::Error),
+            "expected parse-error diagnostic in multi-source scrutiny, got: {:?}",
+            parse_diags
+        );
+    }
+
+    #[test]
+    fn scrutinize_sources_accepts_macro_template_ellipsis_let_and_rejects_malformed_non_macro() {
+        let engine = Engine::new();
+        let macro_mod = r#"
+            (define (f x . spec) x)
+            (define-syntax with-bindings
+              (syntax-rules ()
+                ((with-bindings x ((var . spec) ...) body ...)
+                 (let ((var (f x . spec)) ...)
+                   body ...))))
+        "#;
+        let caller_mod = r#"
+            (define (use-bindings x)
+              (with-bindings x ((a 1) (b 2)) a))
+        "#;
+        let malformed_mod = r#"
+            (define (bad x)
+              (let ((var (f x . spec)) ...)
+                var))
+        "#;
+
+        let ok_diags = engine.scrutinize_sources(&[macro_mod, caller_mod]);
+        let ok_errors: Vec<_> = ok_diags
+            .iter()
+            .filter(|d| d.severity == ScrutinySeverity::Error)
+            .collect();
+        assert!(
+            ok_errors.is_empty(),
+            "expected no errors for macro template with ellipsis let bindings across modules, got: {:?}",
+            ok_errors
+        );
+
+        let bad_diags = engine.scrutinize_sources(&[macro_mod, malformed_mod]);
+        assert!(
+            bad_diags
+                .iter()
+                .any(|d| d.code == "parse-error" && d.severity == ScrutinySeverity::Error),
+            "expected parse-error diagnostic for malformed non-macro let bindings, got: {:?}",
+            bad_diags
         );
     }
 }
